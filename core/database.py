@@ -1,16 +1,26 @@
-from constant import DATABASE_URL
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-
-engine = create_async_engine(DATABASE_URL, echo=True)
-
-AsyncSessionLocal = sessionmaker(
-    bind=engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-)
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.orm import declarative_base,sessionmaker
+from sqlalchemy import create_engine 
 
 
-async def get_db():
-    async with AsyncSessionLocal() as session:
+class DBConfig(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    DATABASE_URL: str
+
+
+db_config= DBConfig()
+
+print(db_config.DATABASE_URL)
+
+Base = declarative_base()
+
+engine = create_engine(db_config.DATABASE_URL)
+Session = sessionmaker(bind=engine)
+
+def get_db():
+    session = Session()
+    try: 
         yield session
+    finally:
+        session.close()
