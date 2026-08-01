@@ -10,12 +10,17 @@ dependencies = [
     "fastapi>=0.141.1",
     "greenlet>=3.5.4",
     "psycopg2>=2.9.12",
-    "pydantic>=2.13.4",
+    "pydantic[email]>=2.13.4",
     "pydantic-settings>=2.14.2",
     "python-dotenv>=1.2.2",
     "ruff>=0.16.1",
     "sqlalchemy>=2.0.51",
     "uvicorn>=0.52.0",
+    "pyjwt>=2.13.0",
+    "pwdlib[argon2]>=0.3.0",
+    "passlib[bcrypt]>=1.7.4",
+    "python-jose[cryptography]>=3.5.0",
+    "bcrypt==3.2.2",
 ]
 [project.scripts]
 dev = "main:start"
