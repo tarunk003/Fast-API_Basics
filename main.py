@@ -1,12 +1,23 @@
-from core.database import Base,engine, get_db
+from core.database import Base, engine, get_db
 import uvicorn
-from fastapi import FastAPI, Depends 
+from fastapi import FastAPI, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+
+from src.users.router import user_routes
+from src.auth.router import auth_routes
+
+# Import models so Base.metadata knows about them before create_all runs
+from src.users.entities.model import User  # noqa: F401
+
 
 Base.metadata.create_all(engine)
 
 app = FastAPI(title="FAST API")
+
+app.include_router(user_routes)
+app.include_router(auth_routes)
+
 
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
@@ -20,6 +31,7 @@ def health(db: Session = Depends(get_db)):
         "status": "ok",
         "database": db_status
     }
+
 
 def start():
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
