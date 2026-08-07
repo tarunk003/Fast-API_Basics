@@ -1,6 +1,9 @@
-from datetime import datetime, timezone 
+from datetime import UTC, datetime
+
 from sqlalchemy import Boolean, Column, DateTime, Integer, String
+
 from core.database import Base
+
 
 class User(Base):
     __tablename__ = "users"
@@ -12,7 +15,7 @@ class User(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(UTC),
         server_default="now()",
         nullable=False,
     )

@@ -1,6 +1,7 @@
-from datetime import datetime, timedelta, timezone
-from passlib.context import CryptContext
+from datetime import UTC, datetime, timedelta
+
 from jose import jwt
+from passlib.context import CryptContext
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,10 +26,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def generate_access_token(user_id: int) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=jwt_config.ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(UTC) + timedelta(minutes=jwt_config.ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {"sub": str(user_id), "exp": expire}
     return jwt.encode(payload, jwt_config.JWT_SECRET, algorithm=jwt_config.JWT_ALGORITHM)
 
 
 def decode_access_token(token: str) -> dict:
     return jwt.decode(token, jwt_config.JWT_SECRET, algorithms=[jwt_config.JWT_ALGORITHM])
+
