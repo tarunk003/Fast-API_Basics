@@ -15,7 +15,8 @@ print(db_config.DATABASE_URL)
 
 Base = declarative_base()
 
-engine = create_engine(db_config.DATABASE_URL)
+engine = create_engine(db_config.DATABASE_URL, pool_pre_ping=True)
+
 Session = sessionmaker(bind=engine)
 
 

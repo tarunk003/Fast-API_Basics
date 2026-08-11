@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session
 from core.database import Base, engine, get_db
 from src.auth.router import auth_routes
 from src.users.router import user_routes
+from src.document.routes import document_routes
+from src.rag.router import router as rag_router
 
 Base.metadata.create_all(engine)
 
@@ -13,6 +15,8 @@ app = FastAPI(title="FAST API")
 
 app.include_router(auth_routes)
 app.include_router(user_routes)
+app.include_router(document_routes)
+app.include_router(rag_router)
 
 
 @app.get("/health")

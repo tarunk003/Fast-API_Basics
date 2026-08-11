@@ -6,10 +6,10 @@ from src.users.entities.dtos import UserUpdate
 from src.users.entities.model import User
 from jose import ExpiredSignatureError, JWTError
 from core.security import decode_access_token
-
+from fastapi import Header
 
 def get_current_user(
-    authorization: str,
+    authorization: str = Header(...),
     db: Session = Depends(get_db),
 ):
 
