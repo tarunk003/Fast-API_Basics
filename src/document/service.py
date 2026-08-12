@@ -2,7 +2,6 @@ import os
 
 os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 
-import io
 import logging
 import uuid
 
@@ -13,71 +12,52 @@ from core.database import Session as DBSessionFactory
 from core.supabase_client import supabase
 from src.document.entities.model import Document
 from src.rag.chunking import chunk_page_text
+from src.rag.docling_pipeline import convert_pdf, extract_page_images
 from src.rag.embeddings import embed_texts
 from src.rag.entities.model import DocumentChunk
-
-from docling.datamodel.base_models import DocumentStream
-from docling.document_converter import DocumentConverter
 
 
 logger = logging.getLogger(__name__)
 
-
 BUCKET_NAME = "documents"
-
-# Reuse a single converter across requests: it lazily loads layout/OCR/table
-# models on first use, so constructing it per-call would be wasteful.
-_docling_converter = DocumentConverter()
-
-
-def _extract_pages(pdf_bytes: bytes) -> list[tuple[int, str]]:
-    """Extract text (paragraphs + tables as markdown) from each page of the PDF.
-
-    Uses Docling for layout-aware parsing, which also OCRs scanned/image-only
-    pages automatically (pdfplumber could not).
-
-    Returns a list of (page_number, page_text) tuples, 1-indexed by page number.
-    """
-    source = DocumentStream(name="document.pdf", stream=io.BytesIO(pdf_bytes))
-    result = _docling_converter.convert(source)
-    doc = result.document
-
-    num_pages = len(doc.pages)  # doc.pages is keyed by 1-indexed page number
-
-    pages: list[tuple[int, str]] = []
-    for page_number in range(1, num_pages + 1):
-        # export_to_markdown(page_no=...) restricts the export to that page,
-        # already rendering any tables on it as markdown.
-        page_text = doc.export_to_markdown(page_no=page_number).strip()
-        pages.append((page_number, page_text))
-
-    return pages
 
 
 def create_chunks_for_document(
     db: Session,
     document_id: uuid.UUID,
     user_id: int,
-    pages: list[tuple[int, str]],  # (page_number, page_text)
+    pages: list[tuple[int, str]],
+    image_records: list[dict] | None = None,
 ) -> None:
     """
-    For each page's extracted text: split into chunks, embed them in a batch,
-    and insert DocumentChunk rows.
+    For each page's extracted text AND each extracted image: split/collect
+    into chunks, embed them all in one batch, and insert DocumentChunk rows.
     """
-    # Step 1: build a flat list of (page_number, chunk_text) across all pages
-    page_chunk_pairs: list[tuple[int, str]] = []
+    image_records = image_records or []
+
+    # entries: (page_number, text, chunk_type, image_url, source_ref, picture_class)
+    entries: list[tuple] = []
+
     for page_number, text in pages:
         for chunk_text in chunk_page_text(text):
-            page_chunk_pairs.append((page_number, chunk_text))
+            entries.append((page_number, chunk_text, "text", None, None, None))
 
-    if not page_chunk_pairs:
-        return  # nothing to embed (e.g. all pages were empty)
+    for rec in image_records:
+        entries.append((
+            rec["page_number"],
+            rec["text"],
+            "image",
+            rec.get("image_url"),
+            rec["source_ref"],
+            rec.get("picture_class"),
+        ))
 
-    # Step 2: embed all chunks in one batch call (much faster than one-by-one)
-    texts = [chunk_text for _, chunk_text in page_chunk_pairs]
+    if not entries:
+        return  # nothing to embed (e.g. all pages were empty and no images extracted)
+
+    texts = [e[1] for e in entries]
     embeddings = embed_texts(texts)
 
-    # Step 3: insert DocumentChunk rows
     chunk_rows = [
         DocumentChunk(
             user_id=user_id,
@@ -85,11 +65,40 @@ def create_chunks_for_document(
             page_number=page_number,
             chunk_text=chunk_text,
             embedding=embedding,
+            chunk_type=chunk_type,
+            image_url=image_url,
+            source_ref=source_ref,
+            picture_class=picture_class,
         )
-        for (page_number, chunk_text), embedding in zip(page_chunk_pairs, embeddings)
+        for (page_number, chunk_text, chunk_type, image_url, source_ref, picture_class), embedding
+        in zip(entries, embeddings)
     ]
     db.add_all(chunk_rows)
     db.commit()
+
+
+def _upload_extracted_images(
+    image_records: list[dict], user_id: int, document_id: uuid.UUID
+) -> None:
+    """Uploads each extracted picture to Supabase storage and sets
+    rec['image_url'] in place. Mutates image_records.
+    """
+    for rec in image_records:
+        safe_ref = rec["source_ref"].lstrip("#/").replace("/", "_")
+        image_path = f"{user_id}/{document_id}/images/{safe_ref}.png"
+        try:
+            supabase.storage.from_(BUCKET_NAME).upload(
+                path=image_path,
+                file=rec["image_bytes"],
+                file_options={"content-type": "image/png"},
+            )
+            rec["image_url"] = supabase.storage.from_(BUCKET_NAME).get_public_url(image_path)
+        except Exception:
+            logger.exception(
+            "Failed to upload image %s for document_id=%s",
+             rec["source_ref"], document_id,
+            )
+            rec["image_url"] = None
 
 
 def _process_document(document_id: uuid.UUID, user_id: int, filename: str, file_bytes: bytes) -> None:
@@ -104,24 +113,22 @@ def _process_document(document_id: uuid.UUID, user_id: int, filename: str, file_
     try:
         document = db.get(Document, document_id)
         if document is None:
-            # Extremely unlikely (row was created moments ago), but guards
-            # against a race/deletion between request and background run.
             logger.error("Document %s vanished before background processing", document_id)
             return
 
         try:
-            pages = _extract_pages(file_bytes)
+            doc, pages = convert_pdf(file_bytes)
+            image_records = extract_page_images(doc)
         except Exception:
             logger.exception(
                 "PDF extraction failed for document_id=%s filename=%s",
-                document_id,
-                filename,
+                document_id, filename,
             )
-            pages = []
+            pages, image_records = [], []
 
-        has_text = any(text for _, text in pages)
+        has_content = any(text for _, text in pages) or bool(image_records)
 
-        if not has_text:
+        if not has_content:
             document.status = "failed"
             db.commit()
             return
@@ -130,7 +137,12 @@ def _process_document(document_id: uuid.UUID, user_id: int, filename: str, file_
         document.status = "ready"
         db.commit()
 
-        create_chunks_for_document(db, document_id=document_id, user_id=user_id, pages=pages)
+        if image_records:
+            _upload_extracted_images(image_records, user_id=user_id, document_id=document_id)
+
+        create_chunks_for_document(
+            db, document_id=document_id, user_id=user_id, pages=pages, image_records=image_records,
+        )
     finally:
         db.close()
 
@@ -165,28 +177,20 @@ def upload_document(
     db: Session,
     background_tasks: BackgroundTasks,
 ) -> Document:
-    # 0. One document per user: if they already have one, replace it --
-    #    delete the old document's chunks/row/storage file automatically
-    #    before proceeding with the new upload, rather than rejecting the
-    #    request.
     existing = db.query(Document).filter(Document.user_id == user_id).first()
     if existing is not None:
         _delete_document_rows_and_file(existing, user_id, db)
 
-    # 1. Validate the file is a PDF
     if file.content_type != "application/pdf":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "Only PDF files are supported",
         )
 
-    # 2. Read the uploaded file into memory once (reused for storage + extraction)
     file_bytes = file.file.read()
     if not file_bytes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded file is empty")
 
-    # 3. Generate the document's id up front so it can be reused as the
-    #    storage key -- avoids a second DB round trip just to learn the id.
     document_id = uuid.uuid4()
     storage_path = f"{user_id}/{document_id}.pdf"
 
@@ -196,13 +200,12 @@ def upload_document(
             file=file_bytes,
             file_options={"content-type": "application/pdf"},
         )
-    except Exception as exc:  # storage upload failure is a genuine request error
+    except Exception as exc:
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
             "Failed to upload file to storage",
         ) from exc
 
-    # 4. Create the Document row (status: processing), reusing the same id
     document = Document(
         id=document_id,
         user_id=user_id,
@@ -212,11 +215,7 @@ def upload_document(
     )
     db.add(document)
     db.commit()
-    # no db.refresh() needed here -- we already know document.id, and
-    # created_at/status were set client-side above, not server-side
 
-    # 5. Schedule extraction + chunking + embedding to run AFTER this
-    #    response is sent, instead of blocking the request on it.
     background_tasks.add_task(
         _process_document,
         document_id=document_id,
@@ -229,11 +228,6 @@ def upload_document(
 
 
 def delete_document(document_id: uuid.UUID, user_id: int, db: Session) -> None:
-    """Fully delete a document: its chunks, its DB row, and its storage file.
-
-    Scoped by user_id (same pattern as get_document) so a user can't delete
-    someone else's document by guessing/enumerating a UUID.
-    """
     document = (
         db.query(Document)
         .filter(Document.id == document_id, Document.user_id == user_id)
@@ -246,11 +240,6 @@ def delete_document(document_id: uuid.UUID, user_id: int, db: Session) -> None:
 
 
 def get_document(document_id: uuid.UUID, user_id: int, db: Session) -> Document:
-    """Fetch a single document, scoped to the requesting user.
-
-    Scoping by user_id (not just document_id) means someone can't view
-    another user's document just by guessing/enumerating a UUID.
-    """
     document = (
         db.query(Document)
         .filter(Document.id == document_id, Document.user_id == user_id)

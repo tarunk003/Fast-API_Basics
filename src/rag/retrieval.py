@@ -25,6 +25,8 @@ class RetrievedChunk:
     page_number: int
     chunk_text: str
     score: float  # meaning differs per search type -- see each function
+    chunk_type: str = "text"          # "text" | "image"
+    image_url: str | None = None      # set only when chunk_type == "image"
 
 
 def vector_search(
@@ -59,6 +61,8 @@ def vector_search(
             page_number=row.DocumentChunk.page_number,
             chunk_text=row.DocumentChunk.chunk_text,
             score=1 - row.distance,
+            chunk_type=row.DocumentChunk.chunk_type,
+            image_url=row.DocumentChunk.image_url,
         )
         for row in rows
     ]
@@ -98,6 +102,8 @@ def keyword_search(
             page_number=row.DocumentChunk.page_number,
             chunk_text=row.DocumentChunk.chunk_text,
             score=row.rank,
+            chunk_type=row.DocumentChunk.chunk_type,
+            image_url=row.DocumentChunk.image_url,
         )
         for row in rows
     ]
@@ -147,10 +153,12 @@ def hybrid_search(
 
 def format_context(chunks: list[RetrievedChunk]) -> str:
     """Turn retrieved chunks into a single context string for an LLM prompt,
-    tagged with document/page so the model can cite sources.
+    tagged with document/page/type so the model can cite sources and knows
+    when a piece of context came from an image (logo/chart/photo) rather
+    than body text.
     """
-    parts = [
-        f"[document_id={c.document_id} page={c.page_number}]\n{c.chunk_text}"
-        for c in chunks
-    ]
+    parts = []
+    for c in chunks:
+        tag = f"[document_id={c.document_id} page={c.page_number} type={c.chunk_type}]"
+        parts.append(f"{tag}\n{c.chunk_text}")
     return "\n\n---\n\n".join(parts)

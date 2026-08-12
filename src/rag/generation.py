@@ -1,5 +1,5 @@
 """
-Answer generation for the PDF RAG pipeline, using Groq's hosted OpenAI OSS
+Answer generation for the PDF RAG pipeline, using Groq's
 models (fast, cheap inference of the open-weight gpt-oss models).
 
 Takes the chunks returned by src.rag.retrieval.hybrid_search() and produces

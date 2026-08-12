@@ -16,6 +16,10 @@ class DocumentChunk(Base):
     document_id = Column(
         UUID(as_uuid=True), ForeignKey("documents.id"), nullable=False, index=True
     )
+    chunk_type = Column(String, nullable=False, server_default="text")  # "text" | "image"
+    image_url = Column(String, nullable=True)
+    source_ref = Column(String, nullable=True)     # picture.self_ref, for tracing an image chunk back to its source
+    picture_class = Column(String, nullable=True)  # "logo" | "chart" | "photo" | None
     page_number = Column(Integer, nullable=False)
     chunk_text = Column(Text, nullable=False)
     embedding = Column(Vector(384), nullable=False)  # BAAI/bge-small-en-v1.5 (sentence-transformers)
