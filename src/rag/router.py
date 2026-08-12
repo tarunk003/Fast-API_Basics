@@ -34,6 +34,8 @@ class SourceOut(BaseModel):
     page_number: int
     chunk_text: str
     score: float
+    chunk_type: str
+    image_url: str | None = None
 
 
 class AskResponse(BaseModel):
@@ -67,6 +69,8 @@ def ask(
                 page_number=c.page_number,
                 chunk_text=c.chunk_text,
                 score=c.score,
+                chunk_type=c.chunk_type,
+                image_url=c.image_url,
             )
             for c in result.sources
         ],
