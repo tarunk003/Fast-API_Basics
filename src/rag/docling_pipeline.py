@@ -148,7 +148,7 @@ def _describe_image(pil_image, prompt: str) -> str:
 
     response = _vlm_client.chat.completions.create(
         model=_GROQ_VLM_MODEL,
-        max_tokens=500,
+        max_tokens=1000,
         messages=[{
             "role": "user",
             "content": [
