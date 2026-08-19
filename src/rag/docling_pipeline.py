@@ -1,6 +1,7 @@
 import base64
 import io
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.constant import load_dotenv
@@ -34,6 +35,21 @@ OCR_SUFFICIENT_CHAR_THRESHOLD = 5
 
 MAX_VLM_WORKERS = 5
 
+# Without a timeout, a single slow/hanging Groq response occupies one of
+# the MAX_VLM_WORKERS threads indefinitely -- with only 5 workers total,
+# even one or two stuck calls can stall the whole batch for a very long
+# time with no visible error. 60s is generous for a single image
+# description; if it needs more than that, something's wrong and it's
+# better to fail that one image and move on than block silently.
+_VLM_CALL_TIMEOUT_SECONDS = 60
+
+# Images sent to the VLM are downscaled to this max dimension before
+# encoding. This is separate from `images_scale` above (which controls
+# resolution for LOCAL OCR accuracy and should stay high) -- a smaller
+# image is usually just as legible to a vision model for transcription
+# purposes, while uploading and processing much faster over the network.
+_VLM_MAX_IMAGE_DIMENSION = 1280
+
 _GROQ_VLM_MODEL = "qwen/qwen3.6-27b"
 
 _DEFAULT_PROMPT = (
@@ -53,13 +69,13 @@ _LOGO_PROMPT = (
 _CHART_CLASSES = {"bar_chart", "line_chart", "pie_chart", "flow_chart", "scatter_chart", "chart"}
 
 
-def _build_pipeline_options(*, force_full_page_ocr: bool) -> PdfPipelineOptions:
+def _build_pipeline_options(*, force_full_page_ocr: bool, images_scale: float = 2.0) -> PdfPipelineOptions:
     options = PdfPipelineOptions()
     options.do_ocr = True
     options.ocr_options = EasyOcrOptions(force_full_page_ocr=force_full_page_ocr)
     options.do_table_structure = True
     options.generate_picture_images = True
-    options.images_scale = 2.0
+    options.images_scale = images_scale
     options.do_picture_classification = True
     options.do_picture_description = False  # we call the VLM ourselves, per-class, only when needed
     return options
@@ -74,24 +90,31 @@ _normal_converter = DocumentConverter(
 )
 _full_ocr_converter = DocumentConverter(
     format_options={
-        InputFormat.PDF: PdfFormatOption(pipeline_options=_build_pipeline_options(force_full_page_ocr=True))
+        InputFormat.PDF: PdfFormatOption(pipeline_options=_build_pipeline_options(force_full_page_ocr=True, images_scale=1.3))
     }
 )
 
-
 def convert_pdf(file_bytes: bytes):
-    """Two-pass conversion: normal pass first, then a full-page-OCR pass
-    reserved for pages that came back with little/no native text.
+    """Two-pass conversion.
 
-    Returns (doc, pages) where `doc` is the DoclingDocument from the normal
-    pass (used afterward for picture extraction) and `pages` is a list of
-    (page_number, page_text), merged from whichever pass produced usable
-    text for that page.
+    Normal pass first (selective OCR, fast). Any page that comes back with
+    little/no text is treated as a "flattened design" page -- text baked
+    into a background image rather than kept as real text -- and the whole
+    document is re-run through a full-page-OCR pass; only the flagged
+    pages' text is taken from that second pass, everything else keeps the
+    normal pass's output.
+
+    Returns (doc, pages) where `doc` is the DoclingDocument used afterward
+    for picture extraction, and `pages` is a list of (page_number,
+    page_text), merged from whichever pass produced usable text for that
+    page.
     """
     source = DocumentStream(name="document.pdf", stream=io.BytesIO(file_bytes))
+    t0 = time.monotonic()
     result = _normal_converter.convert(source)
     doc = result.document
     num_pages = len(doc.pages)
+    logger.info("Normal pass extracted %d pages in %.1fs", num_pages, time.monotonic() - t0)
 
     pages: list[tuple[int, str]] = []
     low_text_page_numbers: list[int] = []
@@ -107,6 +130,7 @@ def convert_pdf(file_bytes: bytes):
             "Re-running full-page OCR for %d/%d low-text pages",
             len(low_text_page_numbers), num_pages,
         )
+        t1 = time.monotonic()
         source2 = DocumentStream(name="document.pdf", stream=io.BytesIO(file_bytes))
         ocr_result = _full_ocr_converter.convert(source2)
         ocr_doc = ocr_result.document
@@ -120,6 +144,7 @@ def convert_pdf(file_bytes: bytes):
             )
             for page_number, text in pages
         ]
+        logger.info("Full-page OCR pass complete in %.1fs", time.monotonic() - t1)
 
     return doc, pages
 
@@ -141,14 +166,34 @@ def _prompt_for_class(predicted_class: str | None) -> str:
     return _DEFAULT_PROMPT
 
 
+def _downscale_for_vlm(pil_image):
+    """Shrink an image so its longest side is at most _VLM_MAX_IMAGE_DIMENSION,
+    keeping aspect ratio. No-op if it's already smaller than that.
+
+    This only affects what's sent to the VLM API -- the original crop (at
+    the full images_scale resolution) is untouched everywhere else.
+    """
+    width, height = pil_image.size
+    longest_side = max(width, height)
+    if longest_side <= _VLM_MAX_IMAGE_DIMENSION:
+        return pil_image
+
+    scale = _VLM_MAX_IMAGE_DIMENSION / longest_side
+    new_size = (int(width * scale), int(height * scale))
+    return pil_image.resize(new_size)
+
+
 def _describe_image(pil_image, prompt: str) -> str:
+    small_image = _downscale_for_vlm(pil_image)
+
     buf = io.BytesIO()
-    pil_image.save(buf, format="PNG")
+    small_image.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode()
 
     response = _vlm_client.chat.completions.create(
         model=_GROQ_VLM_MODEL,
         max_tokens=1000,
+        timeout=_VLM_CALL_TIMEOUT_SECONDS,
         messages=[{
             "role": "user",
             "content": [
@@ -160,7 +205,6 @@ def _describe_image(pil_image, prompt: str) -> str:
     content = response.choices[0].message.content
     content = _THINK_TAG_RE.sub("", content)  # strip the model's chain-of-thought, keep only the final answer
     return content.strip()
-
 
 
 def extract_page_images(doc) -> list[dict]:
@@ -192,6 +236,8 @@ def extract_page_images(doc) -> list[dict]:
             "needs_vlm": len(ocr_text) < OCR_SUFFICIENT_CHAR_THRESHOLD,
         })
 
+    logger.info("Found %d embedded pictures total", len(pending))
+
     if not pending:
         return []
 
@@ -199,6 +245,11 @@ def extract_page_images(doc) -> list[dict]:
     descriptions: dict[int, str] = {}
 
     if to_describe:
+        logger.info(
+            "%d/%d pictures need a VLM call (OCR alone found little/no text on the rest)",
+            len(to_describe), len(pending),
+        )
+        completed = 0
         with ThreadPoolExecutor(max_workers=MAX_VLM_WORKERS) as executor:
             future_to_item = {
                 executor.submit(_describe_image, item["pil_image"], _prompt_for_class(item["predicted_class"])): item
@@ -206,10 +257,18 @@ def extract_page_images(doc) -> list[dict]:
             }
             for future in as_completed(future_to_item):
                 item = future_to_item[future]
+                completed += 1
                 try:
                     descriptions[id(item)] = future.result()
+                    logger.info(
+                        "VLM description %d/%d done (page %s)",
+                        completed, len(to_describe), item["page_number"],
+                    )
                 except Exception:
-                    logger.exception("VLM description failed for picture %s", item["picture"].self_ref)
+                    logger.exception(
+                        "VLM description %d/%d FAILED for picture %s (page %s) -- continuing without it",
+                        completed, len(to_describe), item["picture"].self_ref, item["page_number"],
+                    )
                     descriptions[id(item)] = ""
 
     records: list[dict] = []
